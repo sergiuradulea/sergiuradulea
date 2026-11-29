@@ -1,7 +1,9 @@
+<p>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
   <img src="assets/banner-light.svg" width="100%" alt="Sergiu Radulea, cloud and security architect">
 </picture>
+</p>
 
 I usually get called in when a problem has become too convoluted. I worked at AWS, then went solo in 2021 with [Klusterra](https://klusterra.com), my consultancy for cloud infrastructure, cybersecurity and enterprise AI.
 
