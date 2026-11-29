@@ -1,104 +1,246 @@
-// Builds assets/*.svg. Text becomes outlines, because GitHub shows SVGs as images and they can't load fonts.
-// Run from the repo root: swift scripts/build.swift path/to/Inter-Variable.woff2
-import CoreText
+// Builds assets/*.svg from the images in this folder (the wallpapers were made with Codex).
+// The refraction is worked out here, pixel by pixel: live glass effects don't work in every browser.
+// The text stays real text, so Apple devices show it in San Francisco. SF itself is never embedded.
+// Run from the repo root: swift -O scripts/build.swift
+import CoreGraphics
 import Foundation
+import ImageIO
 
-guard CommandLine.arguments.count == 2,
-  let font = (CTFontManagerCreateFontDescriptorsFromURL(
-    URL(fileURLWithPath: CommandLine.arguments[1]) as CFURL) as? [CTFontDescriptor])?.first
-else { fatalError("usage: swift scripts/build.swift path/to/Inter-Variable.woff2") }
+let scale = 2.0  // pixels per SVG unit
+let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+let noAlpha = CGImageAlphaInfo.noneSkipLast.rawValue
 
-/// Outlines `text`, centred on x, sitting on baseline y.
-func outline(_ text: String, _ size: CGFloat, _ weight: Int, x: CGFloat, y: CGFloat) -> String {
-  let wght = 0x7767_6874
-  let d = CTFontDescriptorCreateCopyWithAttributes(
-    font, [kCTFontVariationAttribute: [wght: weight]] as CFDictionary)
-  let attributed = NSAttributedString(
-    string: text,
-    attributes: [NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithFontDescriptor(d, size, nil)])
-  let line = CTLineCreateWithAttributedString(attributed)
-  let left = x - CTLineGetTypographicBounds(line, nil, nil, nil) / 2
-  var out = ""
-  for run in CTLineGetGlyphRuns(line) as! [CTRun] {
-    let attrs = CTRunGetAttributes(run) as NSDictionary
-    let f = attrs[kCTFontAttributeName] as! CTFont
-    precondition((CTFontCopyFamilyName(f) as String).contains("Inter"), "fell back to another font")
-    let n = CTRunGetGlyphCount(run)
-    var glyphs = [CGGlyph](repeating: 0, count: n)
-    var points = [CGPoint](repeating: .zero, count: n)
-    CTRunGetGlyphs(run, CFRange(), &glyphs)
-    CTRunGetPositions(run, CFRange(), &points)
-    for (g, p) in zip(glyphs, points) {
-      var t = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: left + p.x, ty: y)
-      CTFontCreatePathForGlyph(f, g, &t)?.applyWithBlock { e in
-        let q = e.pointee.points
-        func s(_ i: Int) -> String { String(format: "%.2f %.2f", q[i].x, q[i].y) }
-        switch e.pointee.type {
-        case .moveToPoint: out += "M" + s(0)
-        case .addLineToPoint: out += "L" + s(0)
-        case .addQuadCurveToPoint: out += "Q" + s(0) + " " + s(1)
-        case .addCurveToPoint: out += "C" + s(0) + " " + s(1) + " " + s(2)
-        case .closeSubpath: out += "Z"
-        @unknown default: fatalError()
+/// A picture as three colour channels, each 0...1.
+struct Picture {
+  let w: Int, h: Int
+  var channels: [[Double]]
+}
+
+/// A capsule, in SVG units.
+struct Panel {
+  let x, y, w, h: Double
+}
+
+/// Cuts `crop` (in wallpaper pixels) out of a wallpaper, at `w` x `h` SVG units.
+func load(_ path: String, crop: CGRect, w: Double, h: Double) -> Picture {
+  let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil)!
+  let image = CGImageSourceCreateImageAtIndex(src, 0, nil)!.cropping(to: crop)!
+  let pw = Int(w * scale), ph = Int(h * scale)
+  var px = [UInt8](repeating: 0, count: pw * ph * 4)
+  let ctx = CGContext(
+    data: &px, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw * 4, space: srgb, bitmapInfo: noAlpha)!
+  ctx.interpolationQuality = .high
+  ctx.draw(image, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+  return Picture(w: pw, h: ph, channels: (0..<3).map { c in (0..<pw * ph).map { Double(px[$0 * 4 + c]) / 255 } })
+}
+
+/// Three box blurs, close to a Gaussian.
+func blur(_ input: [Double], w W: Int, h H: Int, radius r: Int) -> [Double] {
+  var a = input
+  for _ in 0..<3 {
+    for (count, length, step, stride) in [(H, W, 1, W), (W, H, W, 1)] {
+      var b = a
+      for line in 0..<count {
+        let o = line * stride
+        func at(_ i: Int) -> Double { a[o + min(max(i, 0), length - 1) * step] }
+        var sum = (-r...r).reduce(0) { $0 + at($1) }
+        for i in 0..<length {
+          b[o + i * step] = sum / Double(2 * r + 1)
+          sum += at(i + r + 1) - at(i - r)
         }
+      }
+      a = b
+    }
+  }
+  return a
+}
+
+func sample(_ a: [Double], w W: Int, h H: Int, _ x: Double, _ y: Double) -> Double {
+  let x = min(max(x, 0), Double(W) - 1.001), y = min(max(y, 0), Double(H) - 1.001)
+  let i = Int(x), j = Int(y), u = x - Double(i), v = y - Double(j), k = j * W + i
+  return (a[k] * (1 - u) + a[k + 1] * u) * (1 - v) + (a[k + W] * (1 - u) + a[k + W + 1] * u) * v
+}
+
+func mix(_ a: Double, _ b: Double, _ t: Double) -> Double { a + (b - a) * t }
+
+/// How one theme's glass looks: what it tints towards, how much, and how bright its rim is.
+struct Glass {
+  let tone, tint, rim, shadow: Double
+}
+
+/// Frosted glass: blurred, a little more colourful, then tinted so text stays readable.
+func frost(_ wall: Picture, _ g: Glass) -> Picture {
+  var out = wall
+  out.channels = wall.channels.map { blur($0, w: wall.w, h: wall.h, radius: 12) }
+  for k in 0..<wall.w * wall.h {
+    let c = out.channels.map { $0[k] }
+    let grey = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    for i in 0..<3 { out.channels[i][k] = mix(min(max(mix(grey, c[i], 1.25), 0), 1), g.tone, g.tint) }
+  }
+  return out
+}
+
+/// The whole picture as seen through the capsule. The SVG clips it to the capsule.
+func refract(_ wall: Picture, _ frosted: Picture, _ panel: Panel, _ g: Glass) -> Picture {
+  let r = panel.h / 2, cy = panel.y + r
+  let bezel = r * 0.48, base = r * 0.25, ior = 1.5  // a domed edge on a flat slab
+  var out = wall
+  for j in 0..<wall.h {
+    for i in 0..<wall.w {
+      let x = (Double(i) + 0.5) / scale, y = (Double(j) + 0.5) / scale
+      let ax = min(max(x, panel.x + r), panel.x + panel.w - r)  // nearest point on the capsule's spine
+      let dx = x - ax, dy = y - cy, len = max(hypot(dx, dy), 1e-6)
+      let nx = dx / len, ny = dy / len
+      let depth = max(r - len, 0)  // distance in from the edge
+      let t = min(depth / bezel, 1), u = 1 - t
+      let height = pow(1 - pow(u, 4), 0.25)
+      let slope = t < 1 ? min(pow(u, 3) / pow(max(1 - pow(u, 4), 1e-6), 0.75), 12) : 0
+      let angle = atan(slope), bent = asin(sin(angle) / ior)
+      let shift = (height * bezel + base) * tan(angle - bent)  // Snell's law: the edge pulls the view inwards
+      let sx = (x - nx * shift) * scale - 0.5, sy = (y - ny * shift) * scale - 0.5
+      let amount = t * t * (3 - 2 * t)
+      let facing = abs(nx * 0.5 + ny * 0.866)  // light from the top left, and its reflection opposite
+      for c in 0..<3 {
+        var v = mix(
+          sample(wall.channels[c], w: wall.w, h: wall.h, sx, sy),
+          sample(frosted.channels[c], w: wall.w, h: wall.h, sx, sy), amount)
+        v = mix(v, 1, g.rim * pow(facing, 2) * exp(-depth / 1.4))
+        v = mix(v, 1, g.rim * 0.16 * exp(-depth / 7))
+        out.channels[c][j * wall.w + i] = v
       }
     }
   }
   return out
 }
 
-/// A notch hanging from the top edge: 12-unit flares at the top, rounded corners at the bottom.
-/// Every size has the same commands, so one can animate into another.
-func notch(width: CGFloat, height: CGFloat) -> String {
-  let l = 440 - width / 2, r = 440 + width / 2, c: CGFloat = height > 100 ? 36 : 14
-  return "M\(l - 12) 0Q\(l) 0 \(l) 12L\(l) \(height - c)Q\(l) \(height) \(l + c) \(height)"
-    + "L\(r - c) \(height)Q\(r) \(height) \(r) \(height - c)L\(r) 12Q\(r) 0 \(r + 12) 0Z"
+func jpeg(_ p: Picture, quality: Double = 0.88) -> String {
+  var px = [UInt8](repeating: 255, count: p.w * p.h * 4)
+  for c in 0..<3 {
+    for k in 0..<p.w * p.h { px[k * 4 + c] = UInt8(min(max(p.channels[c][k], 0), 1) * 255 + 0.5) }
+  }
+  let ctx = CGContext(
+    data: &px, width: p.w, height: p.h, bitsPerComponent: 8, bytesPerRow: p.w * 4, space: srgb, bitmapInfo: noAlpha)!
+  let data = NSMutableData()
+  let dest = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil)!
+  CGImageDestinationAddImage(dest, ctx.makeImage()!, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+  precondition(CGImageDestinationFinalize(dest))
+  return "data:image/jpeg;base64," + (data as Data).base64EncodedString()
+}
+
+/// Every capsule has the same commands, so one can animate into another.
+func capsule(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> String {
+  let r = h / 2, k = r * 0.5523
+  let l = x + r, e = x + w - r
+  return "M\(l) \(y)L\(e) \(y)C\(e + k) \(y) \(x + w) \(y + r - k) \(x + w) \(y + r)"
+    + "C\(x + w) \(y + r + k) \(e + k) \(y + h) \(e) \(y + h)L\(l) \(y + h)"
+    + "C\(l - k) \(y + h) \(x) \(y + r + k) \(x) \(y + r)C\(x) \(y + r - k) \(l - k) \(y) \(l) \(y)Z"
 }
 
 func save(_ name: String, _ svg: String) throws {
   try svg.write(toFile: "assets/\(name).svg", atomically: true, encoding: .utf8)
 }
 
-for (theme, field, ink, mid) in [("light", "#f5f5f7", "#1d1d1f", "#a1a1a6"), ("dark", "#2c2c2e", "#f5f5f7", "#8e8e93")] {
-  // The moving notch is one path, so it has no seams. Reduced motion swaps it for the same shape, already open.
-  let closed = notch(width: 200, height: 36), open = notch(width: 660, height: 236)
+let font = "font-family: -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif"
+let shadowBlur = """
+  <filter id="blur" x="-20%" y="-40%" width="140%" height="200%"><feGaussianBlur stdDeviation="14"/></filter>
+  """
+
+/// The shadow, the glass and its bright edge. `inside` is what shows through the capsule.
+func pane(_ id: String, _ shape: String, _ g: Glass, inside: String, animate: String = "") -> String {
+  """
+  <g class="\(id)">
+  <clipPath id="\(id)"><path d="\(shape)">\(animate)</path></clipPath>
+  <path class="shadow" d="\(shape)" transform="translate(0 8)" opacity="\(g.shadow)" filter="url(#blur)">\(animate)</path>
+  <g clip-path="url(#\(id))">\(inside)</g>
+  <path d="\(shape)" fill="none" stroke="#fff" stroke-opacity="\(g.rim * 0.45)">\(animate)</path>
+  </g>
+  """
+}
+
+let visorIcon = "data:image/png;base64," + (try Data(contentsOf: URL(fileURLWithPath: "scripts/visor-icon.png"))).base64EncodedString()
+
+for (theme, ink, g) in [
+  ("light", "#1d1d1f", Glass(tone: 1, tint: 0.5, rim: 1, shadow: 0.28)),
+  ("dark", "#ffffff", Glass(tone: 0.04, tint: 0.5, rim: 0.8, shadow: 0.6)),
+] {
+  let path = "scripts/wall-\(theme).png"
+
+  // Banner
+  let wall = load(path, crop: CGRect(x: 0, y: 250, width: 1536, height: 524), w: 880, h: 300)
+  let frosted = frost(wall, g)
+  let panel = Panel(x: 120, y: 76, w: 640, h: 176)
+  let open = capsule(panel.x, panel.y, panel.w, panel.h)
+  let closed = capsule(365, 2, 150, 24)  // hidden behind the notch
+  let morph = """
+    <animate attributeName="d" dur="1.6s" values="\(closed);\(closed);\(open)" keyTimes="0;.375;1" calcMode="spline" keySplines="0 0 1 1;.32 .72 0 1"/>
+    """
+  // While it opens, the glass is only frosted: the refraction is right for the final shape alone, so it fades in as it settles.
+  let inside = "<use href=\"#frosted\"/><use class=\"lens\" href=\"#glass\"/>"
+  // Width 170, height 28, with small flares where it meets the top edge.
+  let notch = "M347 0Q355 0 355 8V16Q355 28 367 28H513Q525 28 525 16V8Q525 0 533 0Z"
   try save("banner-\(theme)", """
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" role="img" aria-label="Sergiu Radulea, cloud and security architect">
     <style>
+    text { \(font); text-anchor: middle }
     .still { display: none }
-    .name, .role { animation: show 600ms cubic-bezier(.32,.72,0,1) 1000ms backwards }
-    .role { animation-delay: 1120ms }
-    @keyframes show { from { opacity: 0; transform: translateY(-10px) } }
+    .name, .role { animation: show 600ms cubic-bezier(.32,.72,0,1) 1100ms backwards }
+    .role { animation-delay: 1220ms }
+    .shadow { animation: fade 500ms ease-out 700ms backwards }
+    .lens { animation: fade 500ms ease-out 1100ms backwards }
+    @keyframes fade { from { opacity: 0 } }
+    @keyframes show { from { opacity: 0; transform: translateY(-8px) } }
     @media (prefers-reduced-motion: reduce) {
       .still { display: inline }
       .moving { display: none }
-      .name, .role { animation: none }
+      .name, .role, .shadow, .lens { animation: none }
     }
     </style>
-    <rect width="880" height="300" rx="16" fill="\(field)"/>
-    <path class="still" d="\(open)"/>
-    <path class="moving" d="\(open)"><animate attributeName="d" dur="1.5s" values="\(closed);\(closed);\(open)" keyTimes="0;.4;1" calcMode="spline" keySplines="0 0 1 1;.32 .72 0 1"/></path>
-    <path class="name" fill="#f5f5f7" d="\(outline("Sergiu Radulea", 64, 600, x: 440, y: 120))"/>
-    <path class="role" fill="#a1a1a6" d="\(outline("Cloud and security architect", 32, 400, x: 440, y: 172))"/>
+    <defs>
+    <image id="frosted" width="880" height="300" href="\(jpeg(frosted, quality: 0.6))"/>
+    <image id="glass" width="880" height="300" href="\(jpeg(refract(wall, frosted, panel, g)))"/>
+    \(shadowBlur)
+    <clipPath id="screen"><rect width="880" height="300" rx="16"/></clipPath>
+    </defs>
+    <g clip-path="url(#screen)">
+    <image width="880" height="300" href="\(jpeg(wall))"/>
+    \(pane("still", open, g, inside: inside))
+    \(pane("moving", open, g, inside: inside, animate: morph))
+    <path d="\(notch)"/>
+    <text class="name" x="440" y="162" font-size="60" font-weight="600" fill="\(ink)">Sergiu Radulea</text>
+    <text class="role" x="440" y="209" font-size="32" font-weight="500" fill="\(ink)">Cloud and security architect</text>
+    </g>
     </svg>
     """)
 
-  // Each file includes half the gap between the tiles, so two 50% images fill the row exactly.
-  func tile(_ name: String, left: Bool, _ mark: String) throws {
+  // App buttons. Side by side they show one strip of wallpaper. Each file includes half the gap
+  // between them, so two 50% images fill the row exactly.
+  func button(_ name: String, left: Bool, textWidth: Double, icon: String) throws {
+    let unit = 1536.0 / 880
+    let wall = load(
+      path, crop: CGRect(x: left ? 0 : 440 * unit, y: 376, width: 420 * unit, height: 200 * unit), w: 420, h: 200)
+    let panel = Panel(x: 36, y: 40, w: 348, h: 120)
+    let x = 210 - (76 + 18 + textWidth) / 2  // textWidth: the name in San Francisco, to centre it with its icon
     try save("\(name.lowercased())-\(theme)", """
-      <svg xmlns="http://www.w3.org/2000/svg" viewBox="\(left ? 0 : -10) 0 440 280" role="img" aria-label="\(name)">
-      <rect width="430" height="280" rx="16" fill="\(field)"/>
-      \(mark)
-      <path fill="\(ink)" d="\(outline(name, 36, 600, x: 215, y: 226))"/>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="\(left ? 0 : -10) 0 430 200" role="img" aria-label="\(name)">
+      <style>text { \(font) }</style>
+      <defs>
+      \(shadowBlur)
+      <clipPath id="screen"><rect width="420" height="200" rx="16"/></clipPath>
+      <clipPath id="icon"><rect width="76" height="76" rx="17"/></clipPath>
+      </defs>
+      <g clip-path="url(#screen)">
+      <image width="420" height="200" href="\(jpeg(wall))"/>
+      \(pane("pane", capsule(panel.x, panel.y, panel.w, panel.h), g, inside: "<image width=\"420\" height=\"200\" href=\"\(jpeg(refract(wall, frost(wall, g), panel, g)))\"/>"))
+      <g transform="translate(\(x) 62)">\(icon)</g>
+      <text x="\(x + 94)" y="115" font-size="44" font-weight="600" fill="\(ink)">\(name)</text>
+      </g>
       </svg>
       """)
   }
-  // Lampion's own mark, in one colour.
-  try tile("Lampion", left: true, """
-    <g transform="translate(128.3 22) scale(.68)"><path d="M68 52V138A64 64 0 0 0 187.4 170" fill="none" stroke="\(ink)" stroke-width="28" stroke-linecap="round"/><circle cx="142" cy="122" r="31" fill="\(mid)"/><circle cx="134" cy="114" r="31" fill="\(ink)"/></g>
+  // Lampion's app icon, redrawn at its own proportions.
+  try button("Lampion", left: true, textWidth: 171, icon: """
+    <g clip-path="url(#icon)"><g transform="scale(.07421875)"><rect width="1024" height="1024" fill="#d3e5cd"/><g transform="translate(91.6 81.5) scale(3.286)"><path d="M68 52V138A64 64 0 0 0 187.4 170" fill="none" stroke="#1c2a21" stroke-width="28" stroke-linecap="round"/><circle cx="142" cy="122" r="31" fill="#efc25a"/><circle cx="134" cy="114" r="31" fill="#1c2a21"/></g></g></g>
     """)
-  // A MacBook with its notch cut out of the screen.
-  try tile("visor", left: false, """
-    <path fill="\(ink)" d="M149 50H188V56Q188 62 194 62H236Q242 62 242 56V50H281Q293 50 293 62V143H137V62Q137 50 149 50ZM121 149H309V151Q309 159 301 159H129Q121 159 121 151Z"/>
-    """)
+  // visor's app icon. Its picture has a clear margin, so it is drawn larger to match.
+  try button("visor", left: false, textWidth: 93, icon: "<image x=\"-10\" y=\"-9\" width=\"96\" height=\"96\" href=\"\(visorIcon)\"/>")
 }
