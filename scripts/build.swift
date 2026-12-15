@@ -214,13 +214,13 @@ for (theme, ink, g) in [
 
   // App buttons. Side by side they show one strip of wallpaper. Each file includes half the gap
   // between them, so two 50% images fill the row exactly.
-  func button(_ name: String, left: Bool, textWidth: Double, icon: String) throws {
+  func button(_ name: String, left: Bool, textWidth: Double, icon: String, top: Double = 376, size: Double = 44) throws {
     let unit = 1536.0 / 880
     let wall = load(
-      path, crop: CGRect(x: left ? 0 : 440 * unit, y: 376, width: 420 * unit, height: 200 * unit), w: 420, h: 200)
+      path, crop: CGRect(x: left ? 0 : 440 * unit, y: top, width: 420 * unit, height: 200 * unit), w: 420, h: 200)
     let panel = Panel(x: 36, y: 40, w: 348, h: 120)
     let x = 210 - (76 + 18 + textWidth) / 2  // textWidth: the name in San Francisco, to centre it with its icon
-    try save("\(name.lowercased())-\(theme)", """
+    try save("\(name.lowercased().replacingOccurrences(of: " ", with: "-"))-\(theme)", """
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="\(left ? 0 : -10) 0 430 200" role="img" aria-label="\(name)">
       <style>text { \(font) }</style>
       <defs>
@@ -232,7 +232,7 @@ for (theme, ink, g) in [
       <image width="420" height="200" href="\(jpeg(wall))"/>
       \(pane("pane", capsule(panel.x, panel.y, panel.w, panel.h), g, inside: "<image width=\"420\" height=\"200\" href=\"\(jpeg(refract(wall, frost(wall, g), panel, g)))\"/>"))
       <g transform="translate(\(x) 62)">\(icon)</g>
-      <text x="\(x + 94)" y="115" font-size="44" font-weight="600" fill="\(ink)">\(name)</text>
+      <text x="\(x + 94)" y="\(115 - (44 - size) / 3)" font-size="\(size)" font-weight="600" fill="\(ink)">\(name)</text>
       </g>
       </svg>
       """)
@@ -243,4 +243,13 @@ for (theme, ink, g) in [
     """)
   // visor's app icon. Its picture has a clear margin, so it is drawn larger to match.
   try button("visor", left: false, textWidth: 93, icon: "<image x=\"-10\" y=\"-9\" width=\"96\" height=\"96\" href=\"\(visorIcon)\"/>")
+
+  // The factories, in a second row from lower down the wallpaper. Their names are longer, so the text is smaller.
+  // Factory roof inside a browser window, and inside a phone.
+  try button("Web factory", left: true, textWidth: 185, icon: """
+    <g clip-path="url(#icon)"><rect width="76" height="76" fill="#f5f5f7"/><rect x="13" y="17" width="50" height="42" rx="7" fill="none" stroke="#1d1d1f" stroke-width="4"/><path d="M13 28H63" stroke="#1d1d1f" stroke-width="4"/><path d="M22 52V42L30 37V42L38 37V42L46 37V33H53V52Z" fill="#1d1d1f"/></g>
+    """, top: 560, size: 34)
+  try button("iOS factory", left: false, textWidth: 170, icon: """
+    <g clip-path="url(#icon)"><rect width="76" height="76" fill="#1d1d1f"/><rect x="23" y="11" width="30" height="54" rx="8" fill="none" stroke="#f5f5f7" stroke-width="4"/><path d="M28 58V46L33 42.5V46L38 42.5V46L43 42.5V36H48V58Z" fill="#f5f5f7"/></g>
+    """, top: 560, size: 34)
 }

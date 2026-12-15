@@ -17,4 +17,14 @@ I also build apps:
 
 **[visor](https://github.com/sergiuradulea/visor)** puts your MacBook notch to work. It’s free, open source and written in Swift.
 
+I build them with two factories of my own, also open source:
+
+<p>
+<a href="https://github.com/sergiuradulea/web-app-factory"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/web-factory-dark.svg"><img src="assets/web-factory-light.svg" width="50%" alt="Web factory"></picture></a><a href="https://github.com/sergiuradulea/ios-app-factory"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/ios-factory-dark.svg"><img src="assets/ios-factory-light.svg" width="50%" alt="iOS factory"></picture></a>
+</p>
+
+**[Web factory](https://github.com/sergiuradulea/web-app-factory)** takes a web app from idea to a working version. I plan and approve; Claude Code agents build, check and merge.
+
+**[iOS factory](https://github.com/sergiuradulea/ios-app-factory)** does the same for iPhone apps, up to TestFlight.
+
 Find me on [radulea.com](https://radulea.com), [LinkedIn](https://www.linkedin.com/in/sergiuradulea/) or [X](https://x.com/sergiuspeaks).
